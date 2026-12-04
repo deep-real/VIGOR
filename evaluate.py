@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 
 import argparse
 import json
@@ -17,6 +17,7 @@ from transformers.image_utils import load_image
 
 
 CONCEPT_TYPES = ("primitive", "intermediate", "object", "scene")
+METHODS = ("attention", "gradcam", "logitlens")
 
 DEFAULT_MODEL = "Qwen/Qwen2-VL-2B-Instruct"
 IMAGE_TOKEN_STRINGS = (
@@ -32,6 +33,18 @@ IMAGE_TOKEN_STRINGS = (
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face model ID to evaluate.")
+    parser.add_argument(
+        "--method",
+        choices=METHODS,
+        default="attention",
+        help="How concept heatmaps are computed: attention maps, Grad-CAM, or logit lens.",
+    )
+    parser.add_argument(
+        "--gradcam-layer",
+        type=int,
+        default=-1,
+        help="Language-model layer whose activations Grad-CAM uses (default: last layer).",
+    )
     parser.add_argument(
         "--annotation-path",
         type=Path,
@@ -332,14 +345,15 @@ def attention_grid_size(
     return factor_pair_closest_to_aspect(image_token_count, image_aspect_ratio(image, inputs))
 
 
-def collect_generated_image_attentions(
+def prepare_inputs(
     coco_url: str,
-    caption: str,
+    caption: str | None,
     processor: AutoProcessor,
     model: torch.nn.Module,
     family: str,
     args: argparse.Namespace,
 ) -> dict:
+    """Tokenize the image + prompt and, when a caption is given, the prompt followed by the caption."""
     messages = [
         {
             "role": "user",
@@ -354,15 +368,7 @@ def collect_generated_image_attentions(
     text_prompt = apply_chat_template(processor, messages)
     device = model_device(model)
     inputs = processor(text=[text_prompt], images=[image], padding=True, return_tensors="pt").to(device)
-    forward_inputs = processor(text=[text_prompt + caption], images=[image], padding=True, return_tensors="pt").to(
-        device
-    )
-
     prompt_len = inputs["input_ids"].shape[1]
-    generated_ids = forward_inputs["input_ids"][:, prompt_len:]
-    if generated_ids.shape[1] == 0:
-        raise ValueError("The model did not generate any new tokens.")
-
     prompt_image_token_mask = image_token_mask(inputs, processor, model, prompt_len, device)
     image_token_count = int(prompt_image_token_mask.sum().item())
     grid_h, grid_w = attention_grid_size(inputs, processor, image, image_token_count, family)
@@ -370,11 +376,50 @@ def collect_generated_image_attentions(
         raise ValueError(
             f"Image token count {image_token_count} does not match inferred attention grid {grid_h}x{grid_w}."
         )
+    prepared = {
+        "prompt_inputs": inputs,
+        "prompt_len": prompt_len,
+        "image_token_mask": prompt_image_token_mask,
+        "grid_h": grid_h,
+        "grid_w": grid_w,
+    }
+    if caption is None:
+        return prepared
+
+    forward_inputs = processor(text=[text_prompt + caption], images=[image], padding=True, return_tensors="pt").to(
+        device
+    )
+    generated_ids = forward_inputs["input_ids"][:, prompt_len:]
+    if generated_ids.shape[1] == 0:
+        raise ValueError("The model did not generate any new tokens.")
+
     tokenizer = getattr(processor, "tokenizer", processor)
-    generated_token_texts = [
-        tokenizer.decode([token_id], skip_special_tokens=False) for token_id in generated_ids[0].tolist()
-    ]
-    generated_text = tokenizer.decode(generated_ids[0], skip_special_tokens=False)
+    prepared.update(
+        {
+            "forward_inputs": forward_inputs,
+            "generated_ids": generated_ids[0],
+            "generated_token_texts": [
+                tokenizer.decode([token_id], skip_special_tokens=False) for token_id in generated_ids[0].tolist()
+            ],
+            "generated_text": tokenizer.decode(generated_ids[0], skip_special_tokens=False),
+        }
+    )
+    return prepared
+
+
+def collect_generated_image_attentions(
+    coco_url: str,
+    caption: str,
+    processor: AutoProcessor,
+    model: torch.nn.Module,
+    family: str,
+    args: argparse.Namespace,
+) -> dict:
+    prepared = prepare_inputs(coco_url, caption, processor, model, family, args)
+    forward_inputs = prepared["forward_inputs"]
+    prompt_len = prepared["prompt_len"]
+    prompt_image_token_mask = prepared["image_token_mask"]
+    image_token_count = int(prompt_image_token_mask.sum().item())
 
     with torch.inference_mode():
         forward_output = model(
@@ -403,25 +448,23 @@ def collect_generated_image_attentions(
         generated_image_attentions[:, :, :, idx] = 0
 
     return {
-        "generated_text": generated_text,
-        "generated_token_texts": generated_token_texts,
+        "generated_text": prepared["generated_text"],
+        "generated_token_texts": prepared["generated_token_texts"],
         "generated_image_attentions": generated_image_attentions,
-        "grid_h": grid_h,
-        "grid_w": grid_w,
+        "grid_h": prepared["grid_h"],
+        "grid_w": prepared["grid_w"],
     }
 
 
-def match_concepts_to_heatmaps(
+def find_concept_token_indices(
     concepts: list[str],
     generated_text: str,
     generated_token_texts: list[str],
-    generated_image_attentions: torch.Tensor,
-    grid_h: int,
-    grid_w: int,
-) -> list[dict]:
+) -> dict[str, list[list[int]]]:
+    """Map each concept mentioned in the caption to the caption-token indices of every occurrence."""
     token_spans = find_token_spans(generated_token_texts)
     generated_text_lower = generated_text.lower()
-    matched_concepts = {}
+    occurrences: dict[str, list[list[int]]] = {}
 
     for concept in concepts:
         concept_lower = concept.lower()
@@ -437,19 +480,200 @@ def match_concepts_to_heatmaps(
                 for token_idx, (token_start, token_end) in enumerate(token_spans)
                 if token_start < char_end and token_end > char_start
             ]
-
             if matched_token_indices:
-                concept_attention = generated_image_attentions[matched_token_indices].mean(dim=(0, 1, 2))
-                concept_entry = matched_concepts.setdefault(concept, {"concept": concept, "attentions": []})
-                concept_entry["attentions"].append(concept_attention)
+                occurrences.setdefault(concept, []).append(matched_token_indices)
 
             search_start = char_end
 
-    matched = list(matched_concepts.values())
+    return occurrences
+
+
+def match_concepts_to_heatmaps(
+    concepts: list[str],
+    generated_text: str,
+    generated_token_texts: list[str],
+    generated_image_attentions: torch.Tensor,
+    grid_h: int,
+    grid_w: int,
+) -> list[dict]:
+    occurrences = find_concept_token_indices(concepts, generated_text, generated_token_texts)
+    matched = [
+        {
+            "concept": concept,
+            "attentions": [
+                generated_image_attentions[token_indices].mean(dim=(0, 1, 2)) for token_indices in token_index_lists
+            ],
+        }
+        for concept, token_index_lists in occurrences.items()
+    ]
     for item in matched:
         item["attention_map"] = torch.stack(item["attentions"]).mean(dim=0).reshape(grid_h, grid_w).float()
         item["heatmap"] = normalize_heatmap(item["attention_map"])
     return matched
+
+
+def get_language_layers(model: torch.nn.Module) -> torch.nn.ModuleList:
+    candidates = [
+        ("model", "language_model", "layers"),
+        ("model", "language_model", "model", "layers"),
+        ("language_model", "layers"),
+        ("language_model", "model", "layers"),
+        ("model", "layers"),
+        ("model", "decoder", "layers"),
+        ("language_model", "decoder", "layers"),
+    ]
+    for path in candidates:
+        module = model
+        for attr in path:
+            module = getattr(module, attr, None)
+            if module is None:
+                break
+        if module is not None:
+            return module
+    raise ValueError("Could not locate language-model layers on this model.")
+
+
+def get_lm_head(model: torch.nn.Module) -> torch.nn.Module:
+    lm_head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    if lm_head is None:
+        lm_head = getattr(model, "lm_head", None)
+    if lm_head is None:
+        raise ValueError("Could not locate the language-model head (lm_head) on this model.")
+    return lm_head
+
+
+def module_device(module: torch.nn.Module) -> torch.device:
+    try:
+        return next(module.parameters()).device
+    except StopIteration:
+        return torch.device("cpu")
+
+
+def setup_gradcam(model: torch.nn.Module, layer_index: int) -> torch.nn.Module:
+    """Freeze the model except the target layer, so backward stops at that layer's activations."""
+    layers = get_language_layers(model)
+    target_layer = layers[layer_index % len(layers)]
+    for param in model.parameters():
+        param.requires_grad_(False)
+    for param in target_layer.parameters():
+        param.requires_grad_(True)
+    return target_layer
+
+
+def collect_gradcam_heatmaps(
+    coco_url: str,
+    caption: str,
+    concepts: list[str],
+    processor: AutoProcessor,
+    model: torch.nn.Module,
+    target_layer: torch.nn.Module,
+    family: str,
+    args: argparse.Namespace,
+) -> list[dict]:
+    """Grad-CAM on the target language layer for every caption concept.
+
+    The objective for a concept is the mean logit of its caption tokens (teacher forcing). One forward pass
+    is shared by all concepts of an image; each concept only needs a backward pass to the target layer.
+    """
+    prepared = prepare_inputs(coco_url, caption, processor, model, family, args)
+    occurrences = find_concept_token_indices(concepts, prepared["generated_text"], prepared["generated_token_texts"])
+    if not occurrences:
+        return []
+
+    forward_inputs = prepared["forward_inputs"]
+    prompt_len = prepared["prompt_len"]
+    image_mask = torch.zeros(forward_inputs["input_ids"].shape[1], dtype=torch.bool)
+    image_mask[:prompt_len] = prepared["image_token_mask"].cpu()
+
+    cache = {}
+
+    def forward_hook(_, __, output):
+        cache["activations"] = output[0] if isinstance(output, tuple) else output
+
+    handle = target_layer.register_forward_hook(forward_hook)
+    try:
+        with torch.enable_grad():
+            logits = model(**forward_inputs, return_dict=True, use_cache=False).logits
+    finally:
+        handle.remove()
+    activations = cache["activations"]
+    detached_activations = activations[0].detach()
+    image_mask = image_mask.to(detached_activations.device)
+
+    matched = []
+    for concept, token_index_lists in occurrences.items():
+        token_indices = sorted({idx for token_indices in token_index_lists for idx in token_indices})
+        target_scores = [
+            logits[0, prompt_len - 1 + idx, int(prepared["generated_ids"][idx])] for idx in token_indices
+        ]
+        objective = torch.stack(target_scores).mean()
+        (gradients,) = torch.autograd.grad(objective, activations, retain_graph=True)
+
+        channel_weights = gradients[0].mean(dim=0)
+        token_scores = torch.relu((detached_activations * channel_weights).sum(dim=-1))
+        image_scores = token_scores[image_mask]
+        heatmap = normalize_heatmap(image_scores.reshape(prepared["grid_h"], prepared["grid_w"]))
+        matched.append({"concept": concept, "heatmap": heatmap})
+
+    del logits, activations
+    return matched
+
+
+def collect_logitlens_heatmaps(
+    coco_url: str,
+    concepts: list[str],
+    processor: AutoProcessor,
+    model: torch.nn.Module,
+    family: str,
+    args: argparse.Namespace,
+) -> list[dict]:
+    """Logit lens on the image tokens for every annotated concept.
+
+    Each layer's image-token hidden states are projected through the LM head; a concept's score at a
+    location is the mean softmax probability of its tokens, maximized over layers. Only the image and the
+    prompt are fed to the model, so all annotated concepts are scored, not just those in the caption.
+    """
+    prepared = prepare_inputs(coco_url, None, processor, model, family, args)
+    lm_head = get_lm_head(model)
+    lm_head_device = module_device(lm_head)
+    vocab_size = int(lm_head.weight.shape[0])
+    tokenizer = getattr(processor, "tokenizer", processor)
+
+    concept_token_ids = {}
+    for concept in concepts:
+        token_ids = [
+            token_id
+            for token_id in tokenizer.encode(concept, add_special_tokens=False)
+            if 0 <= token_id < vocab_size
+        ]
+        if token_ids:
+            concept_token_ids[concept] = token_ids
+    if not concept_token_ids:
+        return []
+
+    with torch.inference_mode():
+        outputs = model(**prepared["prompt_inputs"], output_hidden_states=True, return_dict=True, use_cache=False)
+        hidden_states = getattr(outputs, "hidden_states", None)
+        if not hidden_states or len(hidden_states) <= 1:
+            raise ValueError("The model did not return decoder hidden states.")
+
+        image_mask = prepared["image_token_mask"]
+        max_scores: dict[str, torch.Tensor] = {}
+        for layer_hidden_states in hidden_states[1:]:
+            hidden = layer_hidden_states[0, image_mask.to(layer_hidden_states.device)].to(lm_head_device)
+            probabilities = torch.softmax(lm_head(hidden).float(), dim=-1)
+            for concept, token_ids in concept_token_ids.items():
+                scores = probabilities[:, token_ids].mean(dim=-1)
+                previous = max_scores.get(concept)
+                max_scores[concept] = scores if previous is None else torch.maximum(previous, scores)
+
+    return [
+        {
+            "concept": concept,
+            "heatmap": normalize_heatmap(scores.reshape(prepared["grid_h"], prepared["grid_w"])),
+        }
+        for concept, scores in max_scores.items()
+    ]
 
 
 def mean(values: list[float]) -> float:
@@ -544,6 +768,7 @@ def evaluate_model(
     family = model_family(model_id)
     processor, model = load_processor_and_model(model_id, args)
     device = model_device(model)
+    target_layer = setup_gradcam(model, args.gradcam_layer) if args.method == "gradcam" else None
 
     image_results = []
     concept_type_results = {concept_type: new_metric_bucket() for concept_type in CONCEPT_TYPES}
@@ -565,18 +790,26 @@ def evaluate_model(
         concept_metadata = build_concept_metadata(annotation)
 
         try:
-            attention_result = collect_generated_image_attentions(coco_url, caption, processor, model, family, args)
+            if args.method == "gradcam":
+                matched_concepts = collect_gradcam_heatmaps(
+                    coco_url, caption, concepts, processor, model, target_layer, family, args
+                )
+            elif args.method == "logitlens":
+                matched_concepts = collect_logitlens_heatmaps(coco_url, concepts, processor, model, family, args)
+            else:
+                attention_result = collect_generated_image_attentions(
+                    coco_url, caption, processor, model, family, args
+                )
+                matched_concepts = match_concepts_to_heatmaps(
+                    concepts,
+                    attention_result["generated_text"],
+                    attention_result["generated_token_texts"],
+                    attention_result["generated_image_attentions"],
+                    attention_result["grid_h"],
+                    attention_result["grid_w"],
+                )
         except Exception:
             continue
-
-        matched_concepts = match_concepts_to_heatmaps(
-            concepts,
-            attention_result["generated_text"],
-            attention_result["generated_token_texts"],
-            attention_result["generated_image_attentions"],
-            attention_result["grid_h"],
-            attention_result["grid_w"],
-        )
 
         image_metric_bucket = new_metric_bucket()
         for item in matched_concepts:
@@ -591,13 +824,14 @@ def evaluate_model(
                 device,
             )
             resized_heatmap = torch.nn.functional.interpolate(
-                item["heatmap"].unsqueeze(0).unsqueeze(0).float(),
+                item["heatmap"].to(gt_mask.device).unsqueeze(0).unsqueeze(0).float(),
                 size=gt_mask.shape,
                 mode="bilinear",
                 align_corners=False,
             )[0, 0]
+            # Pointing uses the raw attention map for the attention method and the heatmap otherwise.
             resized_attention_map = torch.nn.functional.interpolate(
-                item["attention_map"].unsqueeze(0).unsqueeze(0).float(),
+                item.get("attention_map", item["heatmap"]).to(gt_mask.device).unsqueeze(0).unsqueeze(0).float(),
                 size=gt_mask.shape,
                 mode="bilinear",
                 align_corners=False,

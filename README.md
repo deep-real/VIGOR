@@ -8,7 +8,7 @@ Yanlin Chen · Tang Li · Xi Peng
 
 **NeurIPS 2026**
 
-[Paper](https://openreview.net/forum?id=xlHEXHYvlZ) · [Dataset](https://huggingface.co/datasets/VIGOR-Benchmark/VIGOR-Benchmark)
+[Paper](https://arxiv.org/pdf/2611.13150v1) · [Dataset](https://huggingface.co/datasets/VIGOR-Benchmark/VIGOR-Benchmark)
 
 </div>
 
@@ -19,8 +19,9 @@ A trustworthy MLLM should be correct not only in what it says, but also in the v
 
 ## Installation
 ```
-pip install torch transformers pillow numpy pycocotools tqdm
+pip install torch "transformers>=5.3.0" pillow numpy pycocotools tqdm
 ```
+
 The annotation pipeline additionally requires `openai` and the annotator backends listed in [Acknowledgement](#acknowledgement).
 
 ## Data
@@ -35,7 +36,29 @@ You can also change the model by setting `--model` to the corresponding Hugging 
 ```
 python evaluate.py --model Qwen/Qwen2.5-VL-7B-Instruct
 ```
+
+For InternVL, use the Transformers-native checkpoints, whose ids end in `-HF` (InternVL3.5) or `-hf` (InternVL3):
+```
+python evaluate.py --model OpenGVLab/InternVL3_5-8B-HF
+```
+
+| Family | Model ids |
+|---|---|
+| InternVL3.5 | `OpenGVLab/InternVL3_5-1B-HF`, `OpenGVLab/InternVL3_5-2B-HF`, `OpenGVLab/InternVL3_5-4B-HF`, `OpenGVLab/InternVL3_5-8B-HF`, `OpenGVLab/InternVL3_5-14B-HF`, `OpenGVLab/InternVL3_5-38B-HF` |
+| InternVL3 | `OpenGVLab/InternVL3-1B-hf`, `OpenGVLab/InternVL3-2B-hf`, `OpenGVLab/InternVL3-8B-hf`, `OpenGVLab/InternVL3-14B-hf`, `OpenGVLab/InternVL3-38B-hf` |
+
+The original remote-code checkpoints (for example `OpenGVLab/InternVL3_5-8B`, without the suffix) are not supported: `AutoProcessor` either fails or returns only the tokenizer, so no image is processed and the scores come out as NaN. They hold the same weights as the `-HF` checkpoints, so for InternVL3.5-8B, `evaluate.py`'s inputs give identical outputs on both.
+
 The script prints AP (`mean_auprc`) and Pointing Accuracy (`pointing_accuracy`) for the overall benchmark and for each concept level. Use `--max-images` for a quick smoke test and `--attn-implementation eager` (the default) so that attention maps are returned.
+
+By default, concept heatmaps come from the attention of the caption's concept tokens to the image tokens. Set `--method` to evaluate other explanation methods:
+```
+python evaluate.py --method gradcam     # Grad-CAM on a language-model layer
+python evaluate.py --method logitlens   # logit lens on the image tokens
+```
+- `attention` (default): attention from the concept's caption tokens to the image tokens, averaged over layers and heads.
+- `gradcam`: Grad-CAM on the image-token activations of one language-model layer, with the mean logit of the concept's caption tokens as the target. Choose the layer with `--gradcam-layer` (default `-1`, the last layer).
+- `logitlens`: every layer's image-token hidden states are projected through the LM head; a location's score is the mean probability of the concept's tokens, maximized over layers. The model sees only the image and the prompt, so every annotated concept is scored, not only those mentioned in the caption.
 
 ## Build the Concept Vocabulary
 See `concept_set/`. Candidate concepts are mined from existing vision datasets, filtered and categorized by multiple LLMs, kept only when at least two LLMs agree, and cleaned in a final pass. The step-by-step workflow is documented in [concept_set/README.md](concept_set/README.md).
